@@ -1,7 +1,7 @@
 const dayjs = require("dayjs");
 const utc = require("dayjs/plugin/utc");
 dayjs.extend(utc);
-
+const connect = require("../DBConfig/db");
 
 const { updateData, selectOneData, insertData, deleteData, selectData,customSelectSqlQuery } = require("../models/MasterModel");
 
@@ -288,57 +288,86 @@ createOrUpdateBom = async (req, res) => {
   
 
   // Delete project by ID
-  deleteBom = async (req, res) => {
-    const conn = await require("../DBConfig/db").promise().getConnection();
-    try {
-      const { id } = req.params;
-      const bomId = Number(id);
+  // deleteBom = async (req, res) => {
+  //   const conn = await require("../DBConfig/db").promise().getConnection();
+  //   try {
+  //     const { id } = req.params;
+  //     const bomId = Number(id);
 
-      await conn.beginTransaction();
+  //     await conn.beginTransaction();
 
-      // 1. Delete all BOM items belonging to this BOM's progress steps
-      await conn.query(
-        `DELETE FROM md_bom_item WHERE bom_id = ?`,
-        [bomId]
-      );
+  //     // 1. Delete all BOM items belonging to this BOM's progress steps
+  //     await conn.query(
+  //       `DELETE FROM md_bom_item WHERE bom_id = ?`,
+  //       [bomId]
+  //     );
 
-      // 2. Delete all BOM progress (steps) for this BOM
-      await conn.query(
-        `DELETE FROM md_bom_progress WHERE bom_id = ?`,
-        [bomId]
-      );
+  //     // 2. Delete all BOM progress (steps) for this BOM
+  //     await conn.query(
+  //       `DELETE FROM md_bom_progress WHERE bom_id = ?`,
+  //       [bomId]
+  //     );
 
-      // 3. Null-out or delete references in project estimation table if present
-      //    (using UPDATE to avoid removing estimation records themselves)
-      await conn.query(
-        `UPDATE tx_project_details_with_estimation SET bom_id = NULL WHERE bom_id = ?`,
-        [bomId]
-      );
+  //     // 3. Null-out or delete references in project estimation table if present
+  //     //    (using UPDATE to avoid removing estimation records themselves)
+  //     await conn.query(
+  //       `UPDATE tx_project_details_with_estimation SET bom_id = NULL WHERE bom_id = ?`,
+  //       [bomId]
+  //     );
 
-      // 4. Delete the BOM itself
-      const [result] = await conn.query(
-        `DELETE FROM md_bom WHERE bom_id = ?`,
-        [bomId]
-      );
+  //     // 4. Delete the BOM itself
+  //     const [result] = await conn.query(
+  //       `DELETE FROM md_bom WHERE bom_id = ?`,
+  //       [bomId]
+  //     );
 
-      if (!result.affectedRows) {
-        await conn.rollback();
-        return res.status(404).json({ success: false, message: "BOM not found or already deleted" });
-      }
+  //     if (!result.affectedRows) {
+  //       await conn.rollback();
+  //       return res.status(404).json({ success: false, message: "BOM not found or already deleted" });
+  //     }
 
-      await conn.commit();
-      res.status(200).json({ success: true, message: "BOM deleted successfully" });
-    } catch (error) {
+  //     await conn.commit();
+  //     res.status(200).json({ success: true, message: "BOM deleted successfully" });
+  //   } catch (error) {
+  //     await conn.rollback();
+  //     console.error(error);
+  //     res.status(500).json({ success: false, message: "Unable to delete BOM" });
+  //   } finally {
+  //     conn.release();
+  //   }
+  // };
+
+
+deleteBom = async (req, res) => {
+  let conn;
+  try {
+    const bomId = Number(req.params.id);
+    conn = await connect();
+    await conn.beginTransaction();
+
+    await conn.query(`DELETE FROM md_bom_item WHERE bom_id = ?`, [bomId]);
+    await conn.query(`DELETE FROM md_bom_progress WHERE bom_id = ?`, [bomId]);
+    await conn.query(
+      `UPDATE tx_project_details_with_estimation SET bom_id = NULL WHERE bom_id = ?`,
+      [bomId]
+    );
+    const [result] = await conn.query(`DELETE FROM md_bom WHERE bom_id = ?`, [bomId]);
+
+    if (!result.affectedRows) {
       await conn.rollback();
-      console.error(error);
-      res.status(500).json({ success: false, message: "Unable to delete BOM" });
-    } finally {
-      conn.release();
+      return res.status(404).json({ success: false, message: "BOM not found or already deleted" });
     }
-  };
 
-
-
+    await conn.commit();
+    res.status(200).json({ success: true, message: "BOM deleted successfully" });
+  } catch (error) {
+    if (conn) await conn.rollback();
+    console.error(error);
+    res.status(500).json({ success: false, message: "Unable to delete BOM" });
+  } finally {
+    if (conn) await conn.end();   // your connect() makes end() release to the pool
+  }
+};
 
   getAllBomFullDetails = async (req, res) => {
   try {
