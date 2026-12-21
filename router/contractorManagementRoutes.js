@@ -10,6 +10,7 @@ router.get("/api/contractor-companies", auth, controller.getAllCompanies);
 router.get("/api/contractor-companies/:id", auth, controller.getCompanyById);
 router.post("/api/contractor-companies", auth, controller.createCompany);
 router.put("/api/contractor-companies/:id", auth, controller.updateCompany);
+
 router.delete("/api/contractor-companies/:id", auth, controller.deleteCompany);
 
 // =========================================================================

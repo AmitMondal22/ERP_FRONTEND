@@ -229,7 +229,7 @@ class AttendanceController {
       const created_by = req.user?.id || req.user?.employee_id || req.user?.user_id || 1;
 
       // ----- Basic validation -----
-      if (!records || !records.length) {
+      if (!Array.isArray(records) || records.length === 0) {
         return res.status(400).json({
           success: false,
           message: "records array is required",
@@ -243,13 +243,65 @@ class AttendanceController {
         });
       }
 
+      // Pre-validate all records before opening a DB connection
+      const uniqueEmployeeIds = new Set();
+      const uniqueWorkDates = new Set();
+      for (const r of records) {
+        const { employee_id, work_date, in_out_status = "Y", status } = r;
+        if (!employee_id || !work_date || !status) {
+          throw new Error(
+            `Missing required fields: employee_id=${employee_id}, work_date=${work_date}, status=${status}`
+          );
+        }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(work_date)) {
+          throw new Error(
+            `Invalid work_date format: ${work_date}. Use YYYY-MM-DD`
+          );
+        }
+        const normalizedDir = String(in_out_status).toUpperCase();
+        if (normalizedDir !== "Y" && normalizedDir !== "N") {
+          throw new Error(
+            `Invalid in_out_status: ${in_out_status}. Must be 'Y' or 'N'`
+          );
+        }
+        uniqueEmployeeIds.add(employee_id);
+        uniqueWorkDates.add(work_date);
+      }
+
       const now = dayjs().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
+      const checkOutTime = dayjs().tz("Asia/Kolkata");
 
       conn = await getConnection();
       await conn.beginTransaction();
 
+      // ----- 1. Pre-fetch all active check-ins in ONE query on conn -----
+      const empIds = [...uniqueEmployeeIds];
+      const workDates = [...uniqueWorkDates];
+      const empPh = empIds.map(() => "?").join(",");
+      const datePh = workDates.map(() => "?").join(",");
+
+      const [activeRows] = await conn.execute(
+        `SELECT *, DATE_FORMAT(work_date, '%Y-%m-%d') AS work_date_str
+         FROM ${table}
+         WHERE employee_id IN (${empPh})
+           AND work_date IN (${datePh})
+           AND check_out IS NULL
+         ORDER BY check_in DESC, attendance_id DESC`,
+        [...empIds, ...workDates]
+      );
+
+      // Keep the latest active check-in per (employee_id, work_date)
+      const activeCheckInMap = new Map();
+      for (const row of activeRows) {
+        const key = `${row.employee_id}_${row.work_date_str}`;
+        if (!activeCheckInMap.has(key)) {
+          activeCheckInMap.set(key, row);
+        }
+      }
+
       const checkInRecords = [];
       const checkOutUpdates = [];
+      const queuedCheckInKeys = new Set();
 
       for (const r of records) {
         const {
@@ -259,28 +311,13 @@ class AttendanceController {
           status,
           notes = "",
         } = r;
+        const key = `${employee_id}_${work_date}`;
+        const existingActive = activeCheckInMap.get(key);
 
-        if (!employee_id || !work_date || !status) {
-          throw new Error(
-            `Missing required fields: employee_id=${employee_id}, work_date=${work_date}, status=${status}`
-          );
-        }
-
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(work_date)) {
-          throw new Error(
-            `Invalid work_date format: ${work_date}. Use YYYY-MM-DD`
-          );
-        }
-
-        if (in_out_status.toUpperCase() === "Y") {
+        if (String(in_out_status).toUpperCase() === "Y") {
           // ----- Handle Check-In -----
-          const existingCheckIn = await selectOneData(
-            table,
-            "*",
-            `employee_id = '${employee_id}' AND work_date = '${work_date}' AND check_out IS NULL`
-          );
-
-          if (!existingCheckIn) {
+          if (!existingActive && !queuedCheckInKeys.has(key)) {
+            queuedCheckInKeys.add(key);
             checkInRecords.push({
               project_id: Number(project_id),
               site_id: site_id ? Number(site_id) : null,
@@ -295,6 +332,7 @@ class AttendanceController {
               status,
               notes,
               created_by: Number(created_by) || 1,
+              updated_by: Number(created_by) || 1,
               created_at: now,
             });
           } else {
@@ -302,192 +340,158 @@ class AttendanceController {
               `Employee ${employee_id} already has an active check-in for ${work_date}`
             );
           }
-        } else if (in_out_status.toUpperCase() === "N") {
+        } else {
           // ----- Handle Check-Out -----
-          const existingRecord = await customSelectSqlQuery(
-            `SELECT * FROM ${table} 
-             WHERE employee_id = '${employee_id}' 
-             AND work_date = '${work_date}' 
-             AND check_out IS NULL 
-             ORDER BY check_in DESC 
-             LIMIT 1`
-          );
-
-          if (!existingRecord || existingRecord.length === 0) {
-            // No prior check-in found - cannot checkout without check-in
+          if (!existingActive) {
             throw new Error(
               `No active check-in found for employee ${employee_id} on ${work_date}. Cannot process check-out.`
             );
-          } else {
-            const record = existingRecord[0];
-
-            // Ensure check_in is not null
-            if (!record.check_in) {
-              throw new Error(
-                `Invalid check-in time for employee ${employee_id} on ${work_date}`
-              );
-            }
-
-            // Parse check-in time properly
-            // If check_in is already a Date object, use it directly
-            // Otherwise parse it as a string
-            let checkInTime;
-            if (record.check_in instanceof Date) {
-              checkInTime = dayjs(record.check_in).tz("Asia/Kolkata");
-            } else {
-              // Parse the datetime string from database
-              checkInTime = dayjs.tz(
-                `${work_date} ${record.check_in}`,
-                "YYYY-MM-DD HH:mm:ss",
-                "Asia/Kolkata"
-              );
-            }
-
-            // Current checkout time
-            const checkOutTime = dayjs().tz("Asia/Kolkata");
-
-            console.log("Check-in time:", checkInTime.format("YYYY-MM-DD HH:mm:ss"));
-            console.log("Check-out time:", checkOutTime.format("YYYY-MM-DD HH:mm:ss"));
-
-            // Calculate difference in minutes
-            const diffMinutes = checkOutTime.diff(checkInTime, "minute");
-            console.log("Difference in minutes:", diffMinutes);
-
-            // Convert to hours with decimals
-            let totalHours = diffMinutes / 60;
-            console.log("Total hours:", totalHours);
-
-            // Ensure totalHours is positive
-            if (totalHours < 0) {
-              throw new Error(
-                `Check-out time cannot be before check-in time for employee ${employee_id}`
-              );
-            }
-
-            // Calculate working hours (capped at STANDARD_WORK_HOURS)
-            let workingHour = Math.min(totalHours, STANDARD_WORK_HOURS);
-
-            // Calculate overtime hours (any hours beyond STANDARD_WORK_HOURS)
-            let overtimeHour =
-              totalHours > STANDARD_WORK_HOURS
-                ? totalHours - STANDARD_WORK_HOURS
-                : 0;
-
-            // Round to 2 decimal places
-            workingHour = Math.round(workingHour * 100) / 100;
-            overtimeHour = Math.round(overtimeHour * 100) / 100;
-
-            console.log("Working hours:", workingHour);
-            console.log("Overtime hours:", overtimeHour);
-
-            checkOutUpdates.push({
-              attendance_id: record.attendance_id,
-              updateData: {
-                check_out: now,
-                in_out_status: "N",
-                working_hour: workingHour,
-                overtime_hours: overtimeHour,
-                status: status,
-                notes: notes,
-                updated_at: now,
-              },
-            });
           }
-        } else {
-          throw new Error(
-            `Invalid in_out_status: ${in_out_status}. Must be 'Y' or 'N'`
-          );
+
+          if (!existingActive.check_in) {
+            throw new Error(
+              `Invalid check-in time for employee ${employee_id} on ${work_date}`
+            );
+          }
+
+          let checkInTime;
+          if (existingActive.check_in instanceof Date) {
+            checkInTime = dayjs(existingActive.check_in).tz("Asia/Kolkata");
+          } else {
+            checkInTime = dayjs.tz(
+              `${work_date} ${existingActive.check_in}`,
+              "YYYY-MM-DD HH:mm:ss",
+              "Asia/Kolkata"
+            );
+          }
+
+          const diffMinutes = checkOutTime.diff(checkInTime, "minute");
+          const totalHours = diffMinutes / 60;
+
+          if (totalHours < 0) {
+            throw new Error(
+              `Check-out time cannot be before check-in time for employee ${employee_id}`
+            );
+          }
+
+          const workingHour = Math.round(Math.min(totalHours, STANDARD_WORK_HOURS) * 100) / 100;
+          const overtimeHour = Math.round(
+            (totalHours > STANDARD_WORK_HOURS ? totalHours - STANDARD_WORK_HOURS : 0) * 100
+          ) / 100;
+
+          checkOutUpdates.push({
+            attendance_id: existingActive.attendance_id,
+            updateData: {
+              check_out: now,
+              in_out_status: "N",
+              working_hour: workingHour,
+              overtime_hours: overtimeHour,
+              status,
+              notes,
+              updated_at: now,
+            },
+          });
         }
       }
 
-      // ----- Batch insert for check-ins -----
+      // ----- 2. Batch insert check-ins on the transaction conn -----
+      const insertedCheckInIds = [];
       if (checkInRecords.length > 0) {
-        const columns = Object.keys(checkInRecords[0]).join(",");
-        await batchInsertData(table, columns, checkInRecords);
-      }
+        const cols = Object.keys(checkInRecords[0]);
+        const rowPh = `(${cols.map(() => "?").join(",")})`;
+        const allPh = checkInRecords.map(() => rowPh).join(",");
+        const flatVals = checkInRecords.flatMap((row) => cols.map((c) => row[c]));
 
-      // ----- Batch update for check-outs -----
-      for (const upd of checkOutUpdates) {
-        await updateData(
-          table,
-          upd.updateData,
-          `attendance_id = ${upd.attendance_id}`
+        const [insertRes] = await conn.execute(
+          `INSERT INTO ${table} (${cols.join(",")}) VALUES ${allPh}`,
+          flatVals
         );
+        for (let i = 0; i < checkInRecords.length; i++) {
+          insertedCheckInIds.push(insertRes.insertId + i);
+        }
       }
 
-      // ----- Insert image & geotag metadata into em_attendance_image -----
-      const rootLat = req.body.latitude || null;
-      const rootLng = req.body.longitude || null;
+      // ----- 3. Bulk update check-outs in ONE query on the transaction conn -----
+      if (checkOutUpdates.length > 0) {
+        const whenWorking = [];
+        const whenOvertime = [];
+        const whenStatus = [];
+        const whenNotes = [];
+        const workingParams = [];
+        const overtimeParams = [];
+        const statusParams = [];
+        const notesParams = [];
+        const idList = [];
+
+        for (const upd of checkOutUpdates) {
+          const id = upd.attendance_id;
+          const d = upd.updateData;
+          idList.push(id);
+          whenWorking.push("WHEN ? THEN ?");
+          workingParams.push(id, d.working_hour);
+          whenOvertime.push("WHEN ? THEN ?");
+          overtimeParams.push(id, d.overtime_hours);
+          whenStatus.push("WHEN ? THEN ?");
+          statusParams.push(id, d.status);
+          whenNotes.push("WHEN ? THEN ?");
+          notesParams.push(id, d.notes);
+        }
+
+        const idPh = idList.map(() => "?").join(",");
+        const updateSql = `
+          UPDATE ${table}
+          SET
+            check_out = ?,
+            in_out_status = 'N',
+            working_hour = CASE attendance_id ${whenWorking.join(" ")} END,
+            overtime_hours = CASE attendance_id ${whenOvertime.join(" ")} END,
+            status = CASE attendance_id ${whenStatus.join(" ")} END,
+            notes = CASE attendance_id ${whenNotes.join(" ")} END,
+            updated_by = ?,
+            updated_at = ?
+          WHERE attendance_id IN (${idPh})
+        `;
+
+        await conn.execute(updateSql, [
+          now,
+          ...workingParams,
+          ...overtimeParams,
+          ...statusParams,
+          ...notesParams,
+          Number(created_by) || 1,
+          now,
+          ...idList,
+        ]);
+      }
+
+      // ----- 4. Batch insert ALL image & geotag metadata in ONE query on conn -----
+      const rootLat = req.body.latitude ? parseFloat(req.body.latitude) : null;
+      const rootLng = req.body.longitude ? parseFloat(req.body.longitude) : null;
       const rootImg = req.body.image_url || "default_attendance.jpg";
       const imageFiles = req.files && req.files.length > 0 ? req.files : [];
       const uploadedByVal = Number(created_by) || 1;
+      const imageNames = imageFiles.length > 0 ? imageFiles.map((f) => f.filename) : [rootImg];
 
-      // Handle newly inserted check-in records
-      for (const rec of checkInRecords) {
-        const selectRes = await customSelectSqlQuery(
-          `SELECT attendance_id FROM ${table} 
-           WHERE employee_id = '${rec.employee_id}' AND work_date = '${rec.work_date}' 
-           ORDER BY attendance_id DESC LIMIT 1`
-        );
-
-        const attendanceId = selectRes && selectRes.length > 0 ? selectRes[0].attendance_id : null;
-
-        if (attendanceId) {
-          if (imageFiles.length > 0) {
-            for (const file of imageFiles) {
-              await insertData("em_attendance_image", {
-                attendance_id: Number(attendanceId),
-                image_url: file.filename,
-                image_type: "check_in",
-                latitude: rootLat ? parseFloat(rootLat) : null,
-                longitude: rootLng ? parseFloat(rootLng) : null,
-                uploaded_by: uploadedByVal,
-                created_at: now,
-                updated_at: now,
-              });
-            }
-          } else {
-            await insertData("em_attendance_image", {
-              attendance_id: Number(attendanceId),
-              image_url: rootImg,
-              image_type: "check_in",
-              latitude: rootLat ? parseFloat(rootLat) : null,
-              longitude: rootLng ? parseFloat(rootLng) : null,
-              uploaded_by: uploadedByVal,
-              created_at: now,
-              updated_at: now,
-            });
-          }
+      const imageRows = [];
+      for (const attId of insertedCheckInIds) {
+        for (const imgName of imageNames) {
+          imageRows.push([Number(attId), imgName, "check_in", rootLat, rootLng, uploadedByVal, now, now]);
+        }
+      }
+      for (const upd of checkOutUpdates) {
+        for (const imgName of imageNames) {
+          imageRows.push([Number(upd.attendance_id), imgName, "check_out", rootLat, rootLng, uploadedByVal, now, now]);
         }
       }
 
-      // Handle checkout records
-      for (const upd of checkOutUpdates) {
-        if (imageFiles.length > 0) {
-          for (const file of imageFiles) {
-            await insertData("em_attendance_image", {
-              attendance_id: Number(upd.attendance_id),
-              image_url: file.filename,
-              image_type: "check_out",
-              latitude: rootLat ? parseFloat(rootLat) : null,
-              longitude: rootLng ? parseFloat(rootLng) : null,
-              uploaded_by: uploadedByVal,
-              created_at: now,
-              updated_at: now,
-            });
-          }
-        } else {
-          await insertData("em_attendance_image", {
-            attendance_id: Number(upd.attendance_id),
-            image_url: rootImg,
-            image_type: "check_out",
-            latitude: rootLat ? parseFloat(rootLat) : null,
-            longitude: rootLng ? parseFloat(rootLng) : null,
-            uploaded_by: uploadedByVal,
-            created_at: now,
-            updated_at: now,
-          });
-        }
+      if (imageRows.length > 0) {
+        const imgPh = imageRows.map(() => "(?,?,?,?,?,?,?,?)").join(",");
+        await conn.execute(
+          `INSERT INTO em_attendance_image
+            (attendance_id, image_url, image_type, latitude, longitude, uploaded_by, created_at, updated_at)
+           VALUES ${imgPh}`,
+          imageRows.flat()
+        );
       }
 
       await conn.commit();
@@ -501,7 +505,13 @@ class AttendanceController {
         },
       });
     } catch (err) {
-      if (conn) await conn.rollback();
+      if (conn) {
+        try {
+          await conn.rollback();
+        } catch (_) {
+          // Ignore rollback error if connection was already closed
+        }
+      }
       console.error("createOrUpdateAttendance Error:", err);
       return res.status(500).json({
         success: false,
