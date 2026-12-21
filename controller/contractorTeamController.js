@@ -100,17 +100,20 @@ class ContractorTeamController {
           p.project_name,
           ps.project_site_name AS site_name,
           ps.project_site_name,
-          lead.full_name AS team_lead_name,
-          lead.phone AS team_lead_phone,
-          lead.email AS team_lead_email,
-          COUNT(ce.contractual_employee_id) AS total_members
+          tl.full_name AS team_lead_name,
+          tl.phone AS team_lead_phone,
+          tl.email AS team_lead_email,
+          (
+            SELECT COUNT(*)
+            FROM md_contractual_employee ce
+            WHERE ce.contractor_team_id = ct.contractor_team_id
+          ) AS total_members
         FROM md_contractor_team ct
         LEFT JOIN md_contractor_company cc ON ct.contractor_company_id = cc.contractor_company_id
         LEFT JOIN md_vendor v ON ct.vendor_id = v.vendor_id
         LEFT JOIN md_project p ON ct.project_id = p.project_id
         LEFT JOIN md_project_site ps ON ct.site_id = ps.project_site_id
-        LEFT JOIN md_contractual_employee lead ON ct.team_lead_id = lead.contractual_employee_id
-        LEFT JOIN md_contractual_employee ce ON ct.contractor_team_id = ce.contractor_team_id
+        LEFT JOIN md_contractual_employee tl ON ct.team_lead_id = tl.contractual_employee_id
         WHERE 1=1
       `;
       const params = [];
@@ -137,7 +140,7 @@ class ContractorTeamController {
         params.push(status);
       }
 
-      query += ` GROUP BY ct.contractor_team_id ORDER BY ct.contractor_team_id DESC`;
+      query += ` ORDER BY ct.contractor_team_id DESC`;
 
       const rows = await customSelectSqlQuery2(query, params);
 
@@ -168,15 +171,15 @@ class ContractorTeamController {
           p.project_name,
           ps.project_site_name AS site_name,
           ps.project_site_name,
-          lead.full_name AS team_lead_name,
-          lead.phone AS team_lead_phone,
-          lead.email AS team_lead_email
+          tl.full_name AS team_lead_name,
+          tl.phone AS team_lead_phone,
+          tl.email AS team_lead_email
         FROM md_contractor_team ct
         LEFT JOIN md_contractor_company cc ON ct.contractor_company_id = cc.contractor_company_id
         LEFT JOIN md_vendor v ON ct.vendor_id = v.vendor_id
         LEFT JOIN md_project p ON ct.project_id = p.project_id
         LEFT JOIN md_project_site ps ON ct.site_id = ps.project_site_id
-        LEFT JOIN md_contractual_employee lead ON ct.team_lead_id = lead.contractual_employee_id
+        LEFT JOIN md_contractual_employee tl ON ct.team_lead_id = tl.contractual_employee_id
         WHERE ct.contractor_team_id = ?
       `;
 

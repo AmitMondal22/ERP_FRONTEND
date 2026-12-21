@@ -80,15 +80,17 @@ class ContractorManagementController {
           t.*,
           p.project_name,
           ps.project_site_name,
-          lead.full_name AS team_lead_name,
-          COUNT(e.contractual_employee_id) AS total_members
+          tl.full_name AS team_lead_name,
+          (
+            SELECT COUNT(*)
+            FROM md_contractual_employee e
+            WHERE e.contractor_team_id = t.contractor_team_id
+          ) AS total_members
         FROM md_contractor_team t
         LEFT JOIN md_project p ON t.project_id = p.project_id
         LEFT JOIN md_project_site ps ON t.site_id = ps.project_site_id
-        LEFT JOIN md_contractual_employee lead ON t.team_lead_id = lead.contractual_employee_id
-        LEFT JOIN md_contractual_employee e ON t.contractor_team_id = e.contractor_team_id
+        LEFT JOIN md_contractual_employee tl ON t.team_lead_id = tl.contractual_employee_id
         WHERE t.contractor_company_id = ?
-        GROUP BY t.contractor_team_id
         ORDER BY t.contractor_team_id DESC
       `, [id]);
 

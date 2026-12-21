@@ -3975,9 +3975,9 @@ class WorkProgressAsPerProjectSiteController {
           ct.team_name AS contractor_team_name,
           ct.vendor_id,
           v.vendor_name,
-          lead.full_name AS team_lead_name,
-          lead.phone AS team_lead_phone,
-          lead.email AS team_lead_email,
+          tl.full_name AS team_lead_name,
+          tl.phone AS team_lead_phone,
+          tl.email AS team_lead_email,
 
           -- Creator
           u.name AS creator_name,
@@ -3995,7 +3995,7 @@ class WorkProgressAsPerProjectSiteController {
         LEFT JOIN md_bom_progress bp ON wp.bom_progress_id = bp.bom_progress_id
         LEFT JOIN md_contractor_team ct ON wp.contractor_team_id = ct.contractor_team_id
         LEFT JOIN md_vendor v ON ct.vendor_id = v.vendor_id
-        LEFT JOIN md_contractual_employee lead ON ct.team_lead_id = lead.contractual_employee_id
+        LEFT JOIN md_contractual_employee tl ON ct.team_lead_id = tl.contractual_employee_id
         LEFT JOIN users u ON wp.created_by = u.id
         WHERE wp.date BETWEEN ? AND ?
       `;
