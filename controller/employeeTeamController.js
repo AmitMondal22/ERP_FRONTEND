@@ -1,6 +1,8 @@
 const dayjs = require("dayjs");
 const utc = require("dayjs/plugin/utc");
+const timezone = require("dayjs/plugin/timezone");
 dayjs.extend(utc);
+dayjs.extend(timezone);
 
 
 
@@ -741,6 +743,17 @@ getAllEmployeeByTeamIdFromBody = async (req, res) => {
       });
     }
 
+    const teamId = Number(team_id);
+    const projectId = Number(project_id);
+    const siteId = Number(site_id);
+
+    if (!Number.isInteger(teamId) || !Number.isInteger(projectId) || !Number.isInteger(siteId)) {
+      return res.status(400).json({
+        success: false,
+        message: "team_id, project_id, and site_id must be valid integers",
+      });
+    }
+
     // Normalize status
     const normalizedStatus = String(in_out_status).toUpperCase().trim();
     if (!["Y", "N"].includes(normalizedStatus)) {
@@ -786,6 +799,8 @@ getAllEmployeeByTeamIdFromBody = async (req, res) => {
       FROM md_em_employee_team AS t
       INNER JOIN em_employees AS e
         ON t.employee_id = e.employee_id
+      LEFT JOIN md_team AS mt
+        ON mt.team_id = t.team_id
       LEFT JOIN (
         SELECT a1.employee_id, a1.attendance_id, a1.in_out_status, a1.check_in, a1.check_out
         FROM em_attendance a1
@@ -797,14 +812,16 @@ getAllEmployeeByTeamIdFromBody = async (req, res) => {
         ) a2 ON a1.employee_id = a2.employee_id AND a1.attendance_id = a2.max_id
       ) AS a ON a.employee_id = t.employee_id
       WHERE t.team_id = ?
-        AND t.project_id = ?
-        AND t.site_id = ?
+        AND (
+          (t.project_id = ? AND t.site_id = ?)
+          OR (mt.project_id = ? AND mt.project_site_id = ?)
+        )
         AND t.status = 'Y'
         ${attendanceFilter}
       ORDER BY e.first_name ASC
     `;
 
-    const params = [todayStr, team_id, project_id, site_id];
+    const params = [todayStr, teamId, projectId, siteId, projectId, siteId];
 
     const employees = (await customSelectSqlQuery2(sql, params)) ?? [];
 
