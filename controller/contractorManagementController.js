@@ -1,3 +1,4 @@
+const connect = require("../DBConfig/db");
 const {
   selectData,
   selectOneData,
@@ -240,25 +241,142 @@ class ContractorManagementController {
     }
   };
 
-  // Delete contractor company
+  // Delete contractor company and all teams attached to it
   deleteCompany = async (req, res) => {
+    let conn;
     try {
-      const { id } = req.params;
-
-      // Check if teams exist under this company
-      const teamCount = await countRows("md_contractor_team", `contractor_company_id = ${parseInt(id)}`);
-      if (teamCount > 0) {
-        return res.status(400).json({
-          success: false,
-          message: `Cannot delete company with ${teamCount} active team(s). Reassign or delete teams first.`,
-        });
+      const companyId = parseInt(req.params.id, 10);
+      if (!companyId || Number.isNaN(companyId)) {
+        return res.status(400).json({ success: false, message: "Invalid contractor company ID" });
       }
 
-      await deleteData("md_contractor_company", `contractor_company_id = ${parseInt(id)}`);
-      res.status(200).json({ success: true, message: "Company deleted successfully" });
+      conn = await connect();
+      await conn.beginTransaction();
+
+      // Verify company exists
+      const [companyRows] = await conn.execute(
+        `SELECT contractor_company_id FROM md_contractor_company WHERE contractor_company_id = ?`,
+        [companyId]
+      );
+      if (!companyRows || companyRows.length === 0) {
+        await conn.rollback();
+        return res.status(404).json({ success: false, message: "Contractor company not found" });
+      }
+
+      // Find all teams attached to this company
+      const [teamRows] = await conn.execute(
+        `SELECT contractor_team_id FROM md_contractor_team WHERE contractor_company_id = ?`,
+        [companyId]
+      );
+      const teamIds = teamRows.map((t) => t.contractor_team_id);
+
+      // Check whether md_contractual_employee.contractor_team_id allows NULL (strict MySQL 8 compatibility)
+      const [empTeamCol] = await conn.execute(
+        `SHOW COLUMNS FROM md_contractual_employee LIKE 'contractor_team_id'`
+      );
+      const isTeamIdNullable = empTeamCol?.[0]?.Null === "YES";
+      const detachedTeamValue = isTeamIdNullable ? null : 0;
+
+      if (teamIds.length > 0) {
+        const teamPlaceholders = teamIds.map(() => "?").join(",");
+
+        // Unassign contractual employees attached to these teams
+        await conn.execute(
+          `UPDATE md_contractual_employee
+           SET contractor_team_id = ?, contractor_company_id = NULL, status = 'INACTIVE'
+           WHERE contractor_team_id IN (${teamPlaceholders})`,
+          [detachedTeamValue, ...teamIds]
+        );
+
+        // Preserve DPR history while clearing references to deleted teams
+        await conn.execute(
+          `UPDATE tx_work_progress
+           SET contractor_team_id = NULL
+           WHERE contractor_team_id IN (${teamPlaceholders})`,
+          teamIds
+        );
+
+        // Delete BOM assignment items & assignments linked to these teams
+        await conn.execute(
+          `DELETE bi FROM td_contractor_team_bom_items bi
+           INNER JOIN td_contractor_team_bom_assignment ba ON bi.assignment_id = ba.assignment_id
+           WHERE ba.contractor_team_id IN (${teamPlaceholders})`,
+          teamIds
+        );
+        await conn.execute(
+          `DELETE FROM td_contractor_team_bom_assignment WHERE contractor_team_id IN (${teamPlaceholders})`,
+          teamIds
+        );
+
+        // Delete advances & damage penalties linked to these teams
+        await conn.execute(
+          `DELETE FROM td_contractor_advance_payment WHERE contractor_team_id IN (${teamPlaceholders})`,
+          teamIds
+        );
+        await conn.execute(
+          `DELETE FROM td_contractor_damage_penalty WHERE contractor_team_id IN (${teamPlaceholders})`,
+          teamIds
+        );
+
+        // Delete all teams attached to this company
+        await conn.execute(
+          `DELETE FROM md_contractor_team WHERE contractor_company_id = ?`,
+          [companyId]
+        );
+      }
+
+      // Clean up any remaining company-level links
+      await conn.execute(
+        `UPDATE md_contractual_employee SET contractor_company_id = NULL WHERE contractor_company_id = ?`,
+        [companyId]
+      );
+      await conn.execute(
+        `DELETE bi FROM td_contractor_team_bom_items bi
+         INNER JOIN td_contractor_team_bom_assignment ba ON bi.assignment_id = ba.assignment_id
+         WHERE ba.contractor_company_id = ?`,
+        [companyId]
+      );
+      await conn.execute(
+        `DELETE FROM td_contractor_team_bom_assignment WHERE contractor_company_id = ?`,
+        [companyId]
+      );
+      await conn.execute(
+        `DELETE FROM td_contractor_advance_payment WHERE contractor_company_id = ?`,
+        [companyId]
+      );
+      await conn.execute(
+        `DELETE FROM td_contractor_damage_penalty WHERE contractor_company_id = ?`,
+        [companyId]
+      );
+
+      // Finally delete the contractor company
+      await conn.execute(
+        `DELETE FROM md_contractor_company WHERE contractor_company_id = ?`,
+        [companyId]
+      );
+
+      await conn.commit();
+
+      res.status(200).json({
+        success: true,
+        message:
+          teamIds.length > 0
+            ? `Company and ${teamIds.length} attached team(s) deleted successfully`
+            : "Company deleted successfully",
+        deleted_teams: teamIds.length,
+      });
     } catch (error) {
+      if (conn) {
+        try {
+          await conn.rollback();
+        } catch (rbErr) {
+          console.error("Rollback error in deleteCompany:", rbErr);
+        }
+      }
       console.error("Error deleting contractor company:", error);
       res.status(500).json({ success: false, message: "Failed to delete company", error: error.message });
+    } finally {
+      if (conn) await conn.end();
     }
   };
 
