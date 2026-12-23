@@ -1,14 +1,14 @@
 const dayjs = require("dayjs");
 
 const {
-  
+
   customSelectSqlQuery,
 } = require("../models/MasterModel");
 
 
-class dashboard{
+class dashboard {
 
-    getDashboardData = async (req, res) => {
+  getDashboardData = async (req, res) => {
     try {
       // Run all queries in parallel
       const [monthlySales, monthlyPurchase, projectProgress] = await Promise.all([
@@ -34,7 +34,7 @@ class dashboard{
         `),
 
         // ── 3. PROJECT PROGRESS (fully in SQL — no JS merge loops) ────
-        
+
         // customSelectSqlQuery(`
         //   SELECT
         //     p.project_id,
@@ -175,4 +175,4 @@ class dashboard{
 }
 
 
-module.exports= new dashboard()
+module.exports = new dashboard()

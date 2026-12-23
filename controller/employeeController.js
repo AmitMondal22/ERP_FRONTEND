@@ -671,6 +671,7 @@ dayjs.extend(utc);
 const bcrypt = require("bcrypt");
 const crypto = require("crypto");
 
+const connect = require("../DBConfig/db");
 const {
   insertData,
   selectData,
@@ -723,6 +724,9 @@ const generateEmployeePassword = (firstName, employeeDob) => {
 class EmployeeController {
 
   addEmployee = async (req, res) => {
+    let conn;
+    let inTransaction = false;
+
     try {
       const {
         first_name,
@@ -751,12 +755,56 @@ class EmployeeController {
         role,
       } = req.body;
 
+      const cleanEmail = email && String(email).trim() !== "" ? String(email).trim() : null;
+      const cleanPhone = phone && String(phone).trim() !== "" ? String(phone).trim() : null;
+      const cleanEmId = em_id && String(em_id).trim() !== "" ? String(em_id).trim() : null;
+
       // Required fields
-      if (!first_name || !last_name || !employee_dob) {
+      if (!first_name || !last_name || !employee_dob || !cleanPhone) {
         return res.status(400).json({
           success: false,
           message:
-            "Required fields missing: first_name, last_name, employee_dob",
+            "Required fields missing: first_name, last_name, employee_dob, phone",
+        });
+      }
+
+      conn = await connect();
+
+      // Pre-check duplicates cleanly in a single query
+      const dupConditions = ["u.mobile_no = ?"];
+      const dupParams = [cleanPhone];
+      if (cleanEmail) {
+        dupConditions.push("u.email = ?");
+        dupParams.push(cleanEmail);
+      }
+
+      const [existingUsers] = await conn.execute(
+        `
+          SELECT u.id, u.email, u.mobile_no, e.employee_id
+          FROM users u
+          LEFT JOIN em_employees e ON u.id = e.user_id
+          WHERE ${dupConditions.join(" OR ")}
+          LIMIT 1
+        `,
+        dupParams
+      );
+
+      if (existingUsers.length > 0) {
+        const dup = existingUsers[0];
+        const phoneMatched = String(dup.mobile_no || "") === cleanPhone;
+        const emailMatched = cleanEmail && String(dup.email || "").toLowerCase() === cleanEmail.toLowerCase();
+        const conflictField =
+          phoneMatched && emailMatched
+            ? "Phone number and email"
+            : phoneMatched
+              ? "Phone number"
+              : "Email";
+
+        return res.status(400).json({
+          success: false,
+          message: dup.employee_id
+            ? `${conflictField} already exists for an employee`
+            : `${conflictField} already exists in users (orphan user id ${dup.id} with no employee profile)`,
         });
       }
 
@@ -774,88 +822,150 @@ class EmployeeController {
       );
       const hashedPassword = await bcrypt.hash(plainPassword, 10);
 
-      // Insert into users table
-      const userData = {
-        name: full_name,
-        email: email || null,
-        mobile_no: phone || null,
-        password: hashedPassword,
-        otp: null,
-        otp_status: false,
-        user_status: role === "WK" ? false : true,
-        role,
-        create_by: req.user?.id || null,
-        created_at,
-      };
+      await conn.beginTransaction();
+      inTransaction = true;
 
-      const user_id = await insertData("users", userData);
+      // Insert into users table
+      const [userResult] = await conn.execute(
+        `
+          INSERT INTO users (
+            name, email, mobile_no, password, otp, otp_status,
+            user_status, role, create_by, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        [
+          full_name,
+          cleanEmail,
+          cleanPhone,
+          hashedPassword,
+          null,
+          0,
+          role === "WK" ? 0 : 1,
+          role || "EM",
+          req.user?.id || null,
+          created_at,
+        ]
+      );
+
+      const user_id = userResult?.insertId;
       if (!user_id) throw new Error("Failed to create user");
 
       // Insert into em_employees table
-      const employeeData = {
-        user_id,
-        first_name,
-        middle_name: middle_name || null,
-        last_name,
-        email: email || null,
-        phone: phone || null,
-        employee_dob,
-        hire_date: hire_date || null,
-        department: department || null,
-        job_title: job_title || null,
-        manager_id: manager_id || null,
-        base_salary: base_salary || null,
-        allowance: allowance || null,
-        em_id: em_id || null,
-        employee_address: employee_address || null,
-        bank_name: bank_name || null,
-        bank_account_no: bank_account_no || null,
-        ifsc_no: ifsc_no || null,
-        pf_account_no: pf_account_no || null,
-        city_id: city_id || null,
-        employee_designation_id: employee_designation_id || null,
-        department_id: department_id || null,
-        date_of_joining: date_of_joining || null,
-        status: status || "active",
-        created_at
-      };
+      const [empResult] = await conn.execute(
+        `
+          INSERT INTO em_employees (
+            user_id, first_name, middle_name, last_name, email, phone,
+            employee_dob, hire_date, department, job_title, manager_id,
+            base_salary, allowance, em_id, employee_address, bank_name,
+            bank_account_no, ifsc_no, pf_account_no, city_id,
+            employee_designation_id, department_id, date_of_joining,
+            status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        [
+          user_id,
+          first_name,
+          middle_name || null,
+          last_name,
+          cleanEmail,
+          cleanPhone,
+          employee_dob,
+          hire_date || null,
+          department || null,
+          job_title || null,
+          manager_id || null,
+          base_salary || null,
+          allowance || null,
+          cleanEmId,
+          employee_address || null,
+          bank_name || null,
+          bank_account_no || null,
+          ifsc_no || null,
+          pf_account_no || null,
+          city_id || null,
+          employee_designation_id || null,
+          department_id || null,
+          date_of_joining || null,
+          status || "active",
+          created_at,
+        ]
+      );
 
-      const employee_id = await insertData("em_employees", employeeData);
+      const employee_id = empResult?.insertId;
       if (!employee_id) throw new Error("Failed to create employee");
 
+      await conn.commit();
+      inTransaction = false;
 
-console.log("========== EMAIL DEBUG START ==========");
-console.log("Employee Email :", email);
-console.log("Employee ID :", employee_id);
+      // Release DB connection promptly before sending email
+      await conn.end();
+      conn = null;
 
+      console.log("========== EMAIL DEBUG START ==========");
+      console.log("Employee Email :", cleanEmail);
+      console.log("Employee ID :", employee_id);
 
-      // Send credentials via email (if email exists)
-      if (email) {
-        await sendEmployeeCredentials({
-          to: email,
-          employeeId: employee_id,
-          password: plainPassword,
-        });
+      // Send credentials via email outside transaction so email failure never leaves partial DB state
+      let emailSent = true;
+      if (cleanEmail) {
+        try {
+          await sendEmployeeCredentials({
+            to: cleanEmail,
+            employeeId: employee_id,
+            password: plainPassword,
+          });
+        } catch (mailErr) {
+          emailSent = false;
+          console.error("Failed to send employee credentials email:", mailErr.message);
+        }
       }
 
       return res.status(201).json({
         success: true,
-        message: "Employee created successfully",
+        message: emailSent
+          ? "Employee created successfully"
+          : "Employee created successfully, but credentials email could not be sent",
         data: {
           employee_id,
           user_id,
           full_name,
-          email,
-          role,
+          email: cleanEmail,
+          role: role || "EM",
         },
       });
     } catch (error) {
+      if (conn && inTransaction) {
+        try {
+          await conn.rollback();
+        } catch (rollbackErr) {
+          console.error("Rollback failed in addEmployee:", rollbackErr.message);
+        }
+      }
+
+      if (error?.code === "ER_DUP_ENTRY" || error?.errno === 1062) {
+        const msg = String(error.sqlMessage || error.message || "");
+        const field = msg.includes("email") ? "Email" : "Phone number";
+        return res.status(400).json({
+          success: false,
+          message: `${field} already exists`,
+          error: error.message,
+        });
+      }
+
       console.error("Error in addEmployee:", error);
       return res.status(500).json({
         success: false,
         message: "Unable to add employee",
         error: error.message,
       });
+    } finally {
+      if (conn) {
+        try {
+          await conn.end();
+        } catch (_) {
+          // ignore close/release error
+        }
+      }
     }
   };
 
