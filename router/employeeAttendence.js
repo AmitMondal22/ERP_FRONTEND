@@ -16,6 +16,12 @@ const upload = fileUploader.upload();
 /* =========================================================
    WEB ATTENDANCE ROUTES
    ========================================================= */
+router.get(
+  "/api/attendance/server-time",
+  authcheck,
+  attendanceController.getServerTime
+);
+
 router.post(
   "/api/createorupdateattendence",
   authcheck,

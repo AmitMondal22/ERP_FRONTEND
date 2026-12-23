@@ -23,6 +23,32 @@ const getConnection = require("../DBConfig/db");
 
 class AttendanceController {
   /**
+   * Authoritative server date & time (IST / Asia/Kolkata) so frontend
+   * never relies on the user's local device clock.
+   */
+  getServerTime = async (req, res) => {
+    try {
+      const serverNow = dayjs().tz("Asia/Kolkata");
+      return res.status(200).json({
+        success: true,
+        data: {
+          date: serverNow.format("YYYY-MM-DD"),
+          time: serverNow.format("HH:mm"),
+          datetime: serverNow.format("YYYY-MM-DD HH:mm:ss"),
+          timestamp_ms: serverNow.valueOf(),
+          timezone: "Asia/Kolkata",
+        },
+      });
+    } catch (err) {
+      console.error("getServerTime Error:", err);
+      return res.status(500).json({
+        success: false,
+        message: "Failed to fetch server time",
+      });
+    }
+  };
+
+  /**
    *  CREATE OR UPDATE attendance (bulk capable)
    * If attendance_id exists → Update
    * Else → Insert
@@ -243,19 +269,19 @@ class AttendanceController {
         });
       }
 
-      // Pre-validate all records before opening a DB connection
+      const serverNow = dayjs().tz("Asia/Kolkata");
+      const serverWorkDate = serverNow.format("YYYY-MM-DD");
+      const now = serverNow.format("YYYY-MM-DD HH:mm:ss");
+      const checkOutTime = serverNow;
+
+      // Pre-validate all records before opening a DB connection (work_date is always enforced from server)
       const uniqueEmployeeIds = new Set();
-      const uniqueWorkDates = new Set();
+      const uniqueWorkDates = new Set([serverWorkDate]);
       for (const r of records) {
-        const { employee_id, work_date, in_out_status = "Y", status } = r;
-        if (!employee_id || !work_date || !status) {
+        const { employee_id, in_out_status = "Y", status } = r;
+        if (!employee_id || !status) {
           throw new Error(
-            `Missing required fields: employee_id=${employee_id}, work_date=${work_date}, status=${status}`
-          );
-        }
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(work_date)) {
-          throw new Error(
-            `Invalid work_date format: ${work_date}. Use YYYY-MM-DD`
+            `Missing required fields: employee_id=${employee_id}, status=${status}`
           );
         }
         const normalizedDir = String(in_out_status).toUpperCase();
@@ -265,11 +291,7 @@ class AttendanceController {
           );
         }
         uniqueEmployeeIds.add(employee_id);
-        uniqueWorkDates.add(work_date);
       }
-
-      const now = dayjs().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
-      const checkOutTime = dayjs().tz("Asia/Kolkata");
 
       conn = await getConnection();
       await conn.beginTransaction();
@@ -306,11 +328,11 @@ class AttendanceController {
       for (const r of records) {
         const {
           employee_id,
-          work_date,
           in_out_status = "Y",
           status,
           notes = "",
         } = r;
+        const work_date = serverWorkDate;
         const key = `${employee_id}_${work_date}`;
         const existingActive = activeCheckInMap.get(key);
 
@@ -502,6 +524,8 @@ class AttendanceController {
         details: {
           checkIns: checkInRecords.length,
           checkOuts: checkOutUpdates.length,
+          server_date: serverWorkDate,
+          server_time: serverNow.format("HH:mm"),
         },
       });
     } catch (err) {
@@ -783,13 +807,14 @@ class AttendanceController {
         project_id,
         site_id = null,
         team_id = null,
-        work_date = dayjs().tz("Asia/Kolkata").format("YYYY-MM-DD"),
         in_out_status = "Y",
         status = "Present",
         notes = "",
         latitude = null,
         longitude = null,
       } = req.body;
+
+      const work_date = dayjs().tz("Asia/Kolkata").format("YYYY-MM-DD");
 
       const created_by = req.user?.id || employee_id;
 
