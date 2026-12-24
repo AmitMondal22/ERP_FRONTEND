@@ -910,6 +910,9 @@ class EmployeeController {
 
       const select = `
         a.*,
+        DATE_FORMAT(a.employee_dob, '%Y-%m-%d') AS employee_dob,
+        DATE_FORMAT(a.date_of_joining, '%Y-%m-%d') AS date_of_joining,
+        DATE_FORMAT(a.hire_date, '%Y-%m-%d') AS hire_date,
         b.name AS city_name,
         b.state_id,
         c.name AS state_name,
@@ -1009,8 +1012,9 @@ class EmployeeController {
 
     const select = `
       a.*,
-      a.hire_date,
-      a.date_of_joining,
+      DATE_FORMAT(a.employee_dob, '%Y-%m-%d') AS employee_dob,
+      DATE_FORMAT(a.hire_date, '%Y-%m-%d') AS hire_date,
+      DATE_FORMAT(a.date_of_joining, '%Y-%m-%d') AS date_of_joining,
       b.name AS city_name,
       b.state_id,
       c.name AS state_name,
