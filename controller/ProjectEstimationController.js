@@ -436,130 +436,6 @@ const {
   customSelectSqlQuery2
 } = require("../models/MasterModel");
 
-let estimationSchemaReady = false;
-let estimationSchemaPromise = null;
-
-async function ensureEstimationSchema() {
-  if (estimationSchemaReady) return true;
-  if (estimationSchemaPromise) return estimationSchemaPromise;
-
-  estimationSchemaPromise = (async () => {
-    let conn;
-    let prevSqlMode = null;
-    try {
-      conn = await connect();
-      const [cols] = await conn.query("SHOW COLUMNS FROM tx_project_details_with_estimation");
-      const colMap = new Map(
-        (cols || []).map((c) => [String(c.Field || "").toLowerCase(), c])
-      );
-
-      const bomIdCol = colMap.get("bom_id");
-      const repTaskCol = colMap.get("rep_task");
-      const needsColAlter =
-        !colMap.has("is_it_work_description") ||
-        !colMap.has("project_work_description_id") ||
-        (bomIdCol && String(bomIdCol.Null || "").toUpperCase() === "NO") ||
-        (repTaskCol && !String(repTaskCol.Type || "").toLowerCase().includes("decimal"));
-
-      if (needsColAlter) {
-        const [modeRows] = await conn.query("SELECT @@SESSION.sql_mode AS mode");
-        prevSqlMode = modeRows?.[0]?.mode ?? null;
-        if (prevSqlMode) {
-          const relaxed = prevSqlMode
-            .split(",")
-            .filter(
-              (m) =>
-                !["NO_ZERO_DATE", "NO_ZERO_IN_DATE", "STRICT_TRANS_TABLES", "STRICT_ALL_TABLES"].includes(
-                  m.trim().toUpperCase()
-                )
-            )
-            .join(",");
-          await conn.query("SET SESSION sql_mode = ?", [relaxed]);
-        }
-      }
-
-      if (!colMap.has("is_it_work_description")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_project_details_with_estimation` ADD COLUMN `is_it_work_description` TINYINT(1) NOT NULL DEFAULT 0 AFTER `bom_id`"
-          );
-        } catch (err) {
-          if (err?.errno !== 1060) throw err;
-        }
-      }
-
-      if (!colMap.has("project_work_description_id")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_project_details_with_estimation` ADD COLUMN `project_work_description_id` BIGINT(20) UNSIGNED NULL DEFAULT NULL AFTER `billing_id`"
-          );
-        } catch (err) {
-          if (err?.errno !== 1060) throw err;
-        }
-      }
-
-      if (bomIdCol && String(bomIdCol.Null || "").toUpperCase() === "NO") {
-        await conn.query(
-          "ALTER TABLE `tx_project_details_with_estimation` MODIFY COLUMN `bom_id` INT(11) NULL DEFAULT NULL"
-        );
-      }
-
-      if (repTaskCol && !String(repTaskCol.Type || "").toLowerCase().includes("decimal")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_project_details_with_estimation` MODIFY COLUMN `rep_task` DECIMAL(12,2) NOT NULL DEFAULT 0.00"
-          );
-        } catch (err) {
-          console.warn("ensureEstimationSchema rep_task modify notice:", err.message);
-        }
-      }
-
-      const [indexes] = await conn.query("SHOW INDEX FROM tx_project_details_with_estimation");
-      const indexNames = new Set((indexes || []).map((idx) => String(idx.Key_name || "")));
-
-      if (!indexNames.has("idx_est_proj_site_flag")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_project_details_with_estimation` ADD INDEX `idx_est_proj_site_flag` (`project_id`, `site_id`, `is_it_work_description`)"
-          );
-        } catch (err) {
-          if (err?.errno !== 1061) throw err;
-        }
-      }
-
-      if (!indexNames.has("idx_est_pwd")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_project_details_with_estimation` ADD INDEX `idx_est_pwd` (`project_work_description_id`)"
-          );
-        } catch (err) {
-          if (err?.errno !== 1061) throw err;
-        }
-      }
-
-      estimationSchemaReady = true;
-      return true;
-    } catch (err) {
-      console.error("ensureEstimationSchema error:", err.message);
-      return false;
-    } finally {
-      if (conn) {
-        if (prevSqlMode !== null) {
-          try {
-            await conn.query("SET SESSION sql_mode = ?", [prevSqlMode]);
-          } catch (_) {
-            // ignore sql_mode restore error before releasing connection
-          }
-        }
-        await conn.end();
-      }
-      estimationSchemaPromise = null;
-    }
-  })();
-
-  return estimationSchemaPromise;
-}
-
 class ProjectEstimationController {
 
   // ====================================================== 
@@ -654,8 +530,6 @@ class ProjectEstimationController {
 
   createOrUpdateProjectEstimation = async (req, res) => {
     try {
-      await ensureEstimationSchema();
-
       const {
         project_id,
         site_id,
@@ -872,8 +746,6 @@ class ProjectEstimationController {
   // Add this new method in ProjectEstimationController
   updateEstimationDirect = async (req, res) => {
     try {
-      await ensureEstimationSchema();
-
       const {
         project_estimation_id,
         rep_task,
@@ -1028,8 +900,6 @@ getProjectEstimation = async (req, res) => {
 // ======================================================
 getAllProjectEstimations = async (req, res) => {
   try {
-    await ensureEstimationSchema();
-
     const sql = `
         SELECT t.*,
           p.project_name,
@@ -1186,8 +1056,6 @@ decreaseRepTask = async (req, res) => {
 // ======================================================
 getAllBomFullDetails = async (req, res) => {
   try {
-    await ensureEstimationSchema();
-
     const sql = `
         SELECT 
           t.project_estimation_id,
@@ -1497,8 +1365,6 @@ getAllBomFullDetails = async (req, res) => {
 
 getBomFullDetailsByProjectAndSite = async (req, res) => {
   try {
-    await ensureEstimationSchema();
-
     const { project_id, project_site_id } = req.body;
 
     if (!project_id || !project_site_id) {
@@ -1800,8 +1666,6 @@ getBillingIdByProjectAndBom = async (req, res) => {
 
 getBomFullDetailsOfAllBomByProject = async (req, res) => {
   try {
-    await ensureEstimationSchema();
-
     const { project_id } = req.params;
 
     if (!project_id) {

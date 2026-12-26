@@ -187,171 +187,6 @@ async function deductCurrentStockTransactional(conn, consumedProducts, projectId
   return validItems.length;
 }
 
-let workProgressSchemaReady = false;
-let workProgressSchemaPromise = null;
-
-async function ensureWorkProgressSchema() {
-  if (workProgressSchemaReady) return true;
-  if (workProgressSchemaPromise) return workProgressSchemaPromise;
-
-  workProgressSchemaPromise = (async () => {
-    let conn;
-    let prevSqlMode = null;
-    try {
-      conn = await connect();
-      const [cols] = await conn.query("SHOW COLUMNS FROM tx_work_progress");
-      const colMap = new Map(
-        (cols || []).map((c) => [String(c.Field || "").toLowerCase(), c])
-      );
-
-      const bomIdCol = colMap.get("bom_id");
-      const bomProgressCol = colMap.get("bom_progress_id");
-      const repTaskCol = colMap.get("rep_task");
-      const needsColAlter =
-        !colMap.has("is_it_work_description") ||
-        !colMap.has("project_estimation_id") ||
-        !colMap.has("billing_id") ||
-        !colMap.has("project_work_description_id") ||
-        !colMap.has("service_work_details") ||
-        (bomIdCol && String(bomIdCol.Null || "").toUpperCase() === "NO") ||
-        (bomProgressCol && String(bomProgressCol.Null || "").toUpperCase() === "NO") ||
-        (repTaskCol && !String(repTaskCol.Type || "").toLowerCase().includes("decimal"));
-
-      if (needsColAlter) {
-        const [modeRows] = await conn.query("SELECT @@SESSION.sql_mode AS mode");
-        prevSqlMode = modeRows?.[0]?.mode ?? null;
-        if (prevSqlMode) {
-          const relaxed = prevSqlMode
-            .split(",")
-            .filter(
-              (m) =>
-                !["NO_ZERO_DATE", "NO_ZERO_IN_DATE", "STRICT_TRANS_TABLES", "STRICT_ALL_TABLES"].includes(
-                  m.trim().toUpperCase()
-                )
-            )
-            .join(",");
-          await conn.query("SET SESSION sql_mode = ?", [relaxed]);
-        }
-      }
-
-      if (!colMap.has("is_it_work_description")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_work_progress` ADD COLUMN `is_it_work_description` TINYINT(1) NOT NULL DEFAULT 0 AFTER `project_site_id`"
-          );
-        } catch (err) {
-          if (err?.errno !== 1060) throw err;
-        }
-      }
-
-      if (!colMap.has("project_estimation_id")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_work_progress` ADD COLUMN `project_estimation_id` INT(11) NULL DEFAULT NULL AFTER `is_it_work_description`"
-          );
-        } catch (err) {
-          if (err?.errno !== 1060) throw err;
-        }
-      }
-
-      if (!colMap.has("billing_id")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_work_progress` ADD COLUMN `billing_id` INT(11) NULL DEFAULT NULL AFTER `project_estimation_id`"
-          );
-        } catch (err) {
-          if (err?.errno !== 1060) throw err;
-        }
-      }
-
-      if (!colMap.has("project_work_description_id")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_work_progress` ADD COLUMN `project_work_description_id` BIGINT(20) UNSIGNED NULL DEFAULT NULL AFTER `billing_id`"
-          );
-        } catch (err) {
-          if (err?.errno !== 1060) throw err;
-        }
-      }
-
-      if (!colMap.has("service_work_details")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_work_progress` ADD COLUMN `service_work_details` TEXT NULL DEFAULT NULL AFTER `remarks`"
-          );
-        } catch (err) {
-          if (err?.errno !== 1060) throw err;
-        }
-      }
-
-      if (bomIdCol && String(bomIdCol.Null || "").toUpperCase() === "NO") {
-        await conn.query(
-          "ALTER TABLE `tx_work_progress` MODIFY COLUMN `bom_id` INT(11) NULL DEFAULT NULL"
-        );
-      }
-
-      if (bomProgressCol && String(bomProgressCol.Null || "").toUpperCase() === "NO") {
-        await conn.query(
-          "ALTER TABLE `tx_work_progress` MODIFY COLUMN `bom_progress_id` INT(11) NULL DEFAULT NULL"
-        );
-      }
-
-      if (repTaskCol && !String(repTaskCol.Type || "").toLowerCase().includes("decimal")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_work_progress` MODIFY COLUMN `rep_task` DECIMAL(12,2) NOT NULL DEFAULT 0.00"
-          );
-        } catch (err) {
-          console.warn("ensureWorkProgressSchema rep_task modify notice:", err.message);
-        }
-      }
-
-      const [indexes] = await conn.query("SHOW INDEX FROM tx_work_progress");
-      const indexNames = new Set((indexes || []).map((idx) => String(idx.Key_name || "")));
-
-      if (!indexNames.has("idx_wp_proj_site_flag")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_work_progress` ADD INDEX `idx_wp_proj_site_flag` (`project_id`, `project_site_id`, `is_it_work_description`)"
-          );
-        } catch (err) {
-          if (err?.errno !== 1061) throw err;
-        }
-      }
-
-      if (!indexNames.has("idx_wp_est")) {
-        try {
-          await conn.query(
-            "ALTER TABLE `tx_work_progress` ADD INDEX `idx_wp_est` (`project_estimation_id`)"
-          );
-        } catch (err) {
-          if (err?.errno !== 1061) throw err;
-        }
-      }
-
-      workProgressSchemaReady = true;
-      return true;
-    } catch (err) {
-      console.error("ensureWorkProgressSchema error:", err.message);
-      return false;
-    } finally {
-      if (conn) {
-        if (prevSqlMode !== null) {
-          try {
-            await conn.query("SET SESSION sql_mode = ?", [prevSqlMode]);
-          } catch (_) {
-            // ignore sql_mode restore error before releasing connection
-          }
-        }
-        await conn.end();
-      }
-      workProgressSchemaPromise = null;
-    }
-  })();
-
-  return workProgressSchemaPromise;
-}
-
 class WorkProgressAsPerProjectSiteController {
 
   // ------------------------------------------------------------
@@ -478,8 +313,6 @@ class WorkProgressAsPerProjectSiteController {
   createWorkProgress = async (req, res) => {
     let conn;
     try {
-      await ensureWorkProgressSchema();
-
       const {
         entry_type,
         is_it_work_description = 0,
@@ -2153,8 +1986,6 @@ class WorkProgressAsPerProjectSiteController {
 
   getWorkProgressByProjectAndSite = async (req, res) => {
     try {
-      await ensureWorkProgressSchema();
-
       const { project_id, project_site_id } = req.body;
 
       if (!project_id || !project_site_id) {
@@ -4736,8 +4567,6 @@ class WorkProgressAsPerProjectSiteController {
    */
   getWorkDescriptionProgress = async (req, res) => {
     try {
-      await ensureWorkProgressSchema();
-
       const { project_id, project_site_id, project_estimation_id } = req.body;
 
       if (!project_id || !project_site_id) {
