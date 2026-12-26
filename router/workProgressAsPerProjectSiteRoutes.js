@@ -14,7 +14,10 @@ router.post("/api/create-work-progress-perprojectsite",authcheck, controller.cre
 //router.post("/api/get-by-project-site", controller.getWorkProgressByProjectAndSite);
 
 // READ using project_id + project_site_id (NEW)
-router.post("/api/get-by-project-and-project-site",authcheck, controller.getWorkProgressByProjectAndSite);   
+router.post("/api/get-by-project-and-project-site",authcheck, controller.getWorkProgressByProjectAndSite);
+
+// READ Work-Description-only DPR logs using project_id + project_site_id
+router.post("/api/get-work-description-progress", authcheck, controller.getWorkDescriptionProgress);
 
 /////////////////////////////////////***/ */
 

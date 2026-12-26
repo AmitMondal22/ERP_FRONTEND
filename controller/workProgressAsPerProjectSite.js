@@ -187,6 +187,171 @@ async function deductCurrentStockTransactional(conn, consumedProducts, projectId
   return validItems.length;
 }
 
+let workProgressSchemaReady = false;
+let workProgressSchemaPromise = null;
+
+async function ensureWorkProgressSchema() {
+  if (workProgressSchemaReady) return true;
+  if (workProgressSchemaPromise) return workProgressSchemaPromise;
+
+  workProgressSchemaPromise = (async () => {
+    let conn;
+    let prevSqlMode = null;
+    try {
+      conn = await connect();
+      const [cols] = await conn.query("SHOW COLUMNS FROM tx_work_progress");
+      const colMap = new Map(
+        (cols || []).map((c) => [String(c.Field || "").toLowerCase(), c])
+      );
+
+      const bomIdCol = colMap.get("bom_id");
+      const bomProgressCol = colMap.get("bom_progress_id");
+      const repTaskCol = colMap.get("rep_task");
+      const needsColAlter =
+        !colMap.has("is_it_work_description") ||
+        !colMap.has("project_estimation_id") ||
+        !colMap.has("billing_id") ||
+        !colMap.has("project_work_description_id") ||
+        !colMap.has("service_work_details") ||
+        (bomIdCol && String(bomIdCol.Null || "").toUpperCase() === "NO") ||
+        (bomProgressCol && String(bomProgressCol.Null || "").toUpperCase() === "NO") ||
+        (repTaskCol && !String(repTaskCol.Type || "").toLowerCase().includes("decimal"));
+
+      if (needsColAlter) {
+        const [modeRows] = await conn.query("SELECT @@SESSION.sql_mode AS mode");
+        prevSqlMode = modeRows?.[0]?.mode ?? null;
+        if (prevSqlMode) {
+          const relaxed = prevSqlMode
+            .split(",")
+            .filter(
+              (m) =>
+                !["NO_ZERO_DATE", "NO_ZERO_IN_DATE", "STRICT_TRANS_TABLES", "STRICT_ALL_TABLES"].includes(
+                  m.trim().toUpperCase()
+                )
+            )
+            .join(",");
+          await conn.query("SET SESSION sql_mode = ?", [relaxed]);
+        }
+      }
+
+      if (!colMap.has("is_it_work_description")) {
+        try {
+          await conn.query(
+            "ALTER TABLE `tx_work_progress` ADD COLUMN `is_it_work_description` TINYINT(1) NOT NULL DEFAULT 0 AFTER `project_site_id`"
+          );
+        } catch (err) {
+          if (err?.errno !== 1060) throw err;
+        }
+      }
+
+      if (!colMap.has("project_estimation_id")) {
+        try {
+          await conn.query(
+            "ALTER TABLE `tx_work_progress` ADD COLUMN `project_estimation_id` INT(11) NULL DEFAULT NULL AFTER `is_it_work_description`"
+          );
+        } catch (err) {
+          if (err?.errno !== 1060) throw err;
+        }
+      }
+
+      if (!colMap.has("billing_id")) {
+        try {
+          await conn.query(
+            "ALTER TABLE `tx_work_progress` ADD COLUMN `billing_id` INT(11) NULL DEFAULT NULL AFTER `project_estimation_id`"
+          );
+        } catch (err) {
+          if (err?.errno !== 1060) throw err;
+        }
+      }
+
+      if (!colMap.has("project_work_description_id")) {
+        try {
+          await conn.query(
+            "ALTER TABLE `tx_work_progress` ADD COLUMN `project_work_description_id` BIGINT(20) UNSIGNED NULL DEFAULT NULL AFTER `billing_id`"
+          );
+        } catch (err) {
+          if (err?.errno !== 1060) throw err;
+        }
+      }
+
+      if (!colMap.has("service_work_details")) {
+        try {
+          await conn.query(
+            "ALTER TABLE `tx_work_progress` ADD COLUMN `service_work_details` TEXT NULL DEFAULT NULL AFTER `remarks`"
+          );
+        } catch (err) {
+          if (err?.errno !== 1060) throw err;
+        }
+      }
+
+      if (bomIdCol && String(bomIdCol.Null || "").toUpperCase() === "NO") {
+        await conn.query(
+          "ALTER TABLE `tx_work_progress` MODIFY COLUMN `bom_id` INT(11) NULL DEFAULT NULL"
+        );
+      }
+
+      if (bomProgressCol && String(bomProgressCol.Null || "").toUpperCase() === "NO") {
+        await conn.query(
+          "ALTER TABLE `tx_work_progress` MODIFY COLUMN `bom_progress_id` INT(11) NULL DEFAULT NULL"
+        );
+      }
+
+      if (repTaskCol && !String(repTaskCol.Type || "").toLowerCase().includes("decimal")) {
+        try {
+          await conn.query(
+            "ALTER TABLE `tx_work_progress` MODIFY COLUMN `rep_task` DECIMAL(12,2) NOT NULL DEFAULT 0.00"
+          );
+        } catch (err) {
+          console.warn("ensureWorkProgressSchema rep_task modify notice:", err.message);
+        }
+      }
+
+      const [indexes] = await conn.query("SHOW INDEX FROM tx_work_progress");
+      const indexNames = new Set((indexes || []).map((idx) => String(idx.Key_name || "")));
+
+      if (!indexNames.has("idx_wp_proj_site_flag")) {
+        try {
+          await conn.query(
+            "ALTER TABLE `tx_work_progress` ADD INDEX `idx_wp_proj_site_flag` (`project_id`, `project_site_id`, `is_it_work_description`)"
+          );
+        } catch (err) {
+          if (err?.errno !== 1061) throw err;
+        }
+      }
+
+      if (!indexNames.has("idx_wp_est")) {
+        try {
+          await conn.query(
+            "ALTER TABLE `tx_work_progress` ADD INDEX `idx_wp_est` (`project_estimation_id`)"
+          );
+        } catch (err) {
+          if (err?.errno !== 1061) throw err;
+        }
+      }
+
+      workProgressSchemaReady = true;
+      return true;
+    } catch (err) {
+      console.error("ensureWorkProgressSchema error:", err.message);
+      return false;
+    } finally {
+      if (conn) {
+        if (prevSqlMode !== null) {
+          try {
+            await conn.query("SET SESSION sql_mode = ?", [prevSqlMode]);
+          } catch (_) {
+            // ignore sql_mode restore error before releasing connection
+          }
+        }
+        await conn.end();
+      }
+      workProgressSchemaPromise = null;
+    }
+  })();
+
+  return workProgressSchemaPromise;
+}
+
 class WorkProgressAsPerProjectSiteController {
 
   // ------------------------------------------------------------
@@ -313,26 +478,148 @@ class WorkProgressAsPerProjectSiteController {
   createWorkProgress = async (req, res) => {
     let conn;
     try {
+      await ensureWorkProgressSchema();
+
       const {
+        entry_type,
+        is_it_work_description = 0,
         project_id,
         project_site_id,
-        bom_id,
-        bom_progress_id,
-        contractor_team_id,
-        remarks,
+        project_estimation_id = null,
+        billing_id = null,
+        work_details_id = null,
+        project_work_description_id = null,
+        bom_id = null,
+        bom_progress_id = null,
+        contractor_team_id = null,
+        remarks = null,
+        service_work_details = null,
         total_progress,
         rep_task,
-        packet_qty,
-        total_qty_of_material_used,
+        packet_qty = 0,
+        total_qty_of_material_used = 0,
         date,
         billing_status,
         consumed_products = []
       } = req.body;
 
       const created_by = req.user?.id || null;
+      const isWorkDescFlag =
+        is_it_work_description === true ||
+          is_it_work_description === 1 ||
+          is_it_work_description === "1" ||
+          String(entry_type || "").trim().toUpperCase() === "WORK_DESCRIPTION"
+          ? 1
+          : 0;
 
-      /* ---------------- BASIC VALIDATION ---------------- */
-      if (!project_id || !project_site_id || !bom_id) {
+      const nowFormatted = dayjs().utc().format("YYYY-MM-DD HH:mm:ss");
+      const effectiveDate = date || dayjs().utcOffset(330).format("YYYY-MM-DD");
+
+      if (!project_id || !project_site_id) {
+        return res.status(400).json({
+          success: false,
+          message: "project_id and project_site_id are required"
+        });
+      }
+
+      if (date && !/^\d{4}-\d{2}-\d{2}$/.test(String(date))) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid date format. Use YYYY-MM-DD"
+        });
+      }
+
+      /* ---------------- WORK DESCRIPTION DPR FLOW (NO MATERIALS / NO STOCK DEDUCTION) ---------------- */
+      if (isWorkDescFlag === 1) {
+        const parsedQty = Number(total_progress ?? rep_task);
+        if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+          return res.status(400).json({
+            success: false,
+            message: "Valid positive total_progress is required for Work Description DPR"
+          });
+        }
+
+        const workDetailsText = String(service_work_details || "").trim();
+        if (!workDetailsText) {
+          return res.status(400).json({
+            success: false,
+            message: "service_work_details is required for Work Description DPR"
+          });
+        }
+
+        const rawBillId = billing_id ?? work_details_id ?? null;
+        if (!project_estimation_id && !rawBillId && !project_work_description_id) {
+          return res.status(400).json({
+            success: false,
+            message: "project_estimation_id, billing_id, or project_work_description_id is required"
+          });
+        }
+
+        let estSql = `
+          SELECT project_estimation_id, billing_id, project_work_description_id
+          FROM tx_project_details_with_estimation
+          WHERE project_id = ?
+            AND site_id = ?
+            AND is_it_work_description = 1
+        `;
+        const estParams = [Number(project_id), Number(project_site_id)];
+
+        if (project_estimation_id) {
+          estSql += ` AND project_estimation_id = ?`;
+          estParams.push(Number(project_estimation_id));
+        } else if (rawBillId) {
+          estSql += ` AND billing_id = ?`;
+          estParams.push(Number(rawBillId));
+        } else {
+          estSql += ` AND project_work_description_id = ?`;
+          estParams.push(Number(project_work_description_id));
+        }
+        estSql += ` LIMIT 1`;
+
+        const matchedEstimation = await customSelectSqlQuery2(estSql, estParams, false);
+        if (!matchedEstimation) {
+          return res.status(404).json({
+            success: false,
+            message: "Planned Work Description entry not found for selected project and site"
+          });
+        }
+
+        const insertPayload = {
+          project_id: Number(project_id),
+          project_site_id: Number(project_site_id),
+          is_it_work_description: 1,
+          project_estimation_id: matchedEstimation.project_estimation_id,
+          billing_id: matchedEstimation.billing_id ?? (rawBillId ? Number(rawBillId) : null),
+          project_work_description_id:
+            matchedEstimation.project_work_description_id ??
+            (project_work_description_id ? Number(project_work_description_id) : null),
+          bom_id: null,
+          bom_progress_id: null,
+          contractor_team_id: contractor_team_id ? parseInt(contractor_team_id, 10) : null,
+          remarks: remarks ? String(remarks).trim() : null,
+          service_work_details: workDetailsText,
+          total_progress: String(parsedQty),
+          rep_task: parsedQty,
+          packet_qty: 0,
+          total_qty_of_material_used: 0,
+          date: effectiveDate,
+          billing_status: billing_status || "PENDING",
+          created_by: created_by || 1,
+          created_at: nowFormatted,
+          updated_at: nowFormatted
+        };
+
+        const insertId = await insertData("tx_work_progress", insertPayload);
+
+        return res.status(201).json({
+          success: true,
+          message: "Work description progress created successfully",
+          work_progress_site_id: insertId
+        });
+      }
+
+      /* ---------------- EXISTING BOM DPR VALIDATION ---------------- */
+      if (!bom_id) {
         return res.status(400).json({
           success: false,
           message: "project_id, project_site_id and bom_id are required"
@@ -383,11 +670,14 @@ class WorkProgressAsPerProjectSiteController {
       await conn.beginTransaction();
 
       /* 1. Insert tx_work_progress */
-      const nowFormatted = dayjs().utc().format("YYYY-MM-DD HH:mm:ss");
+      const resolvedBomBillingId = billing_id ?? work_details_id ?? null;
       const progressSql = `
         INSERT INTO tx_work_progress (
           project_id,
           project_site_id,
+          is_it_work_description,
+          project_estimation_id,
+          billing_id,
           bom_id,
           bom_progress_id,
           contractor_team_id,
@@ -401,21 +691,24 @@ class WorkProgressAsPerProjectSiteController {
           created_by,
           created_at,
           updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `;
 
       const progressValues = [
         project_id,
         project_site_id,
+        0,
+        project_estimation_id ? Number(project_estimation_id) : null,
+        resolvedBomBillingId ? Number(resolvedBomBillingId) : null,
         bom_id,
         bom_progress_id || null,
-        contractor_team_id ? parseInt(contractor_team_id) : null,
+        contractor_team_id ? parseInt(contractor_team_id, 10) : null,
         remarks || null,
         total_progress || 0,
         rep_task || 0,
         packet_qty || 0,
         total_qty_of_material_used || 0,
-        date || dayjs().format("YYYY-MM-DD"),
+        effectiveDate,
         billing_status || "PENDING",
         created_by || null,
         nowFormatted,
@@ -1860,6 +2153,8 @@ class WorkProgressAsPerProjectSiteController {
 
   getWorkProgressByProjectAndSite = async (req, res) => {
     try {
+      await ensureWorkProgressSchema();
+
       const { project_id, project_site_id } = req.body;
 
       if (!project_id || !project_site_id) {
@@ -1869,59 +2164,6 @@ class WorkProgressAsPerProjectSiteController {
         });
       }
 
-      /* ---------------- BOM STRUCTURE DATA ---------------- */
-      // const bomSql = `
-      //   SELECT
-      //     t.project_estimation_id,
-      //     t.project_id,
-      //     p.project_name,
-      //     t.site_id,
-      //     s.project_site_name,
-      //     t.bom_id,
-      //     b.bom_name,
-      //     t.rep_task,
-      //     t.billing_id,
-      //     t.bom_price,
-      //     t.bom_unit,
-      //     t.bom_value_unit,
-
-      //     pb.project_work_description,
-      //     pb.unit AS billing_unit,
-
-      //     bp.bom_progress_id,
-      //     bp.bom_progress_name,
-      //     bp.sl_number,
-
-      //     bi.bom_item_id,
-      //     bi.product_id,
-      //     bi.qty AS per_unit_qty,
-      //     bi.total_qty,
-
-      //     pr.product_name,
-      //     pr.product_type_id,
-      //     pr.hsn_code,
-      //     uom.unit_name AS unit
-
-      //   FROM tx_project_details_with_estimation t
-      //   LEFT JOIN md_project p ON t.project_id = p.project_id
-      //   LEFT JOIN md_project_site s ON t.site_id = s.project_site_id
-      //   LEFT JOIN md_bom b ON t.bom_id = b.bom_id
-      //   LEFT JOIN md_project_billing pb ON t.billing_id = pb.billing_id
-      //   LEFT JOIN md_bom_progress bp ON t.bom_id = bp.bom_id
-      //   LEFT JOIN md_bom_item bi 
-      //     ON bp.bom_progress_id = bi.bom_progress_id
-      //    AND t.bom_id = bi.bom_id
-      //   LEFT JOIN md_product pr ON bi.product_id = pr.product_id
-      //   LEFT JOIN md_unit uom ON pr.unit_id = uom.unit_id
-
-      //   WHERE t.project_id = ?
-      //     AND t.site_id = ?
-
-      //   ORDER BY t.billing_id, t.bom_id, bp.sl_number, bi.bom_item_id
-      // `;
-
-
-
       const bomSql = `
       SELECT
         t.project_estimation_id,
@@ -1929,8 +2171,10 @@ class WorkProgressAsPerProjectSiteController {
         p.project_name,
         t.site_id,
         s.project_site_name,
+        t.is_it_work_description,
+        t.project_work_description_id,
         t.bom_id,
-        b.bom_name,
+        COALESCE(NULLIF(t.bom_name, ''), b.bom_name, rwd.work_description) AS bom_name,
         t.rep_task,
         t.billing_id,
         t.bom_price,
@@ -1961,6 +2205,8 @@ class WorkProgressAsPerProjectSiteController {
       LEFT JOIN md_project_billing pb ON t.billing_id = pb.billing_id
       LEFT JOIN md_project_work_description wd
         ON pb.project_work_description_id = wd.project_work_description_id
+      LEFT JOIN md_project_work_description rwd
+        ON t.project_work_description_id = rwd.project_work_description_id
       LEFT JOIN md_bom_progress bp ON t.bom_id = bp.bom_id
       LEFT JOIN md_bom_item bi 
         ON bp.bom_progress_id = bi.bom_progress_id
@@ -1971,17 +2217,9 @@ class WorkProgressAsPerProjectSiteController {
       WHERE t.project_id = ?
         AND t.site_id = ?
 
-      ORDER BY t.billing_id, t.bom_id, bp.sl_number, bi.bom_item_id
+      ORDER BY t.billing_id, t.project_estimation_id, t.bom_id, bp.sl_number, bi.bom_item_id
     `;
 
-
-      /* ---------------- MATERIAL USED PER WORK-PROGRESS ENTRY ---------------- */
-      // FIX: DATE_FORMAT forces MySQL to return a plain 'YYYY-MM-DD' STRING,
-      // instead of DATE(...) which many drivers (e.g. mysql2 without
-      // `dateStrings: true`) hand back as a JS Date object. Comparing a Date
-      // object to a string with !== always returns true, which is why
-      // bom_completed_today was always coming back as 0 previously.
-      // ⚠️ Replace w.created_at below with your actual date column if different.
       const materialSql = `
       SELECT
         w.work_progress_site_id,
@@ -2003,16 +2241,36 @@ class WorkProgressAsPerProjectSiteController {
         si.product_id
     `;
 
-      // FIX: derive "today" from the DATABASE's own clock (same source as
-      // created_at), not from Node's `new Date()`. If the app server and DB
-      // server ever run in different timezones, computing "today" locally in
-      // Node can silently put today's rows in the wrong bucket. Also returned
-      // as a plain string via DATE_FORMAT so it's directly comparable.
+      const workDescSql = `
+      SELECT
+        w.work_progress_site_id,
+        w.project_estimation_id,
+        w.billing_id,
+        w.project_work_description_id,
+        w.contractor_team_id,
+        ct.team_name AS contractor_team_name,
+        w.rep_task,
+        w.total_progress,
+        w.service_work_details,
+        w.remarks,
+        DATE_FORMAT(w.date, '%Y-%m-%d') AS work_date,
+        DATE_FORMAT(w.created_at, '%Y-%m-%d') AS created_date,
+        w.billing_status
+      FROM tx_work_progress w
+      LEFT JOIN md_contractor_team ct
+        ON w.contractor_team_id = ct.contractor_team_id
+      WHERE w.project_id = ?
+        AND w.project_site_id = ?
+        AND w.is_it_work_description = 1
+      ORDER BY w.date DESC, w.work_progress_site_id DESC
+    `;
+
       const todaySql = `SELECT DATE_FORMAT(NOW(), '%Y-%m-%d') AS today_date`;
 
-      const [bomRows, materialRows, todayRows] = await Promise.all([
+      const [bomRows, materialRows, workDescRows, todayRows] = await Promise.all([
         customSelectSqlQuery2(bomSql, [project_id, project_site_id]),
         customSelectSqlQuery2(materialSql, [project_id, project_site_id]),
+        customSelectSqlQuery2(workDescSql, [project_id, project_site_id]),
         customSelectSqlQuery2(todaySql, []),
       ]);
 
@@ -2095,6 +2353,37 @@ class WorkProgressAsPerProjectSiteController {
       const bomCompletedYesterdayMin = new Map(); // excludes today
       const bomCompletedBeforeThisMonthMin = new Map(); // excludes this month
 
+      const workDescEntriesMap = new Map();
+      for (const row of workDescRows || []) {
+        const estKey = row.project_estimation_id || `bill_${row.billing_id}`;
+        if (!workDescEntriesMap.has(estKey)) {
+          workDescEntriesMap.set(estKey, {
+            tillDate: 0,
+            today: 0,
+            thisMonth: 0,
+            updates: [],
+          });
+        }
+        const agg = workDescEntriesMap.get(estKey);
+        const qty = toNum(row.rep_task ?? row.total_progress, 0);
+        const dStr = normalizeDateStr(row.created_date || row.work_date);
+
+        agg.tillDate += qty;
+        if (dStr === todayStr) agg.today += qty;
+        if (dStr && dStr >= monthStartStr) agg.thisMonth += qty;
+        agg.updates.push({
+          work_progress_site_id: row.work_progress_site_id,
+          date: row.work_date,
+          rep_task: qty,
+          total_progress: row.total_progress,
+          service_work_details: row.service_work_details,
+          remarks: row.remarks,
+          contractor_team_id: row.contractor_team_id,
+          contractor_team_name: row.contractor_team_name || null,
+          billing_status: row.billing_status,
+        });
+      }
+
       /* ---------------- BUILD NESTED STRUCTURE ---------------- */
       const billingMap = new Map();
 
@@ -2116,6 +2405,8 @@ class WorkProgressAsPerProjectSiteController {
         if (!billing.boms.has(row.project_estimation_id)) {
           billing.boms.set(row.project_estimation_id, {
             project_estimation_id: row.project_estimation_id,
+            is_it_work_description: Boolean(row.is_it_work_description),
+            project_work_description_id: row.project_work_description_id || null,
             bom_id: row.bom_id,
             bom_name: row.bom_name,
             rep_task: row.rep_task,
@@ -2126,6 +2417,7 @@ class WorkProgressAsPerProjectSiteController {
             remaining_bom_quantity: 0, // filled in after the loop
             bom_completed_today: 0, // filled in after the loop
             bom_completed_this_month: 0, // filled in after the loop
+            work_updates: [],
             progresses: new Map(),
           });
         }
@@ -2232,24 +2524,30 @@ class WorkProgressAsPerProjectSiteController {
         const bomsArray = [];
 
         for (const bom of billing.boms.values()) {
-          const bomInstanceKey = `${bom.project_estimation_id}_${bom.bom_id}`;
-
-          const completedTillDate = bomCompletedTillDateMin.get(bomInstanceKey) || 0;
-          const completedTillYesterday = bomCompletedYesterdayMin.get(bomInstanceKey) || 0;
-          const completedBeforeThisMonth = bomCompletedBeforeThisMonthMin.get(bomInstanceKey) || 0;
           const repTaskNum = toNum(bom.rep_task, 0);
 
-          bom.bom_completed_till_date = completedTillDate;
-          // Clamped at 0 — a BOM can't be "over-completed" in a negative sense
-          // from this metric's point of view (guards against bad/legacy data).
-          bom.remaining_bom_quantity = Math.max(0, repTaskNum - completedTillDate);
-          // Clamped at 0 too — a negative value would only occur if usage
-          // records were edited/deleted after being counted, which shouldn't
-          // be surfaced as "negative progress today".
-          bom.bom_completed_today = Math.max(0, completedTillDate - completedTillYesterday);
-          // Same clamping rationale as bom_completed_today, but measured
-          // against the start of the current month instead of yesterday.
-          bom.bom_completed_this_month = Math.max(0, completedTillDate - completedBeforeThisMonth);
+          if (bom.is_it_work_description) {
+            const wdAgg =
+              workDescEntriesMap.get(bom.project_estimation_id) ||
+              workDescEntriesMap.get(`bill_${billing.billing_id}`);
+            const completedTillDate = wdAgg ? Math.round(wdAgg.tillDate * 100) / 100 : 0;
+            bom.bom_completed_till_date = completedTillDate;
+            bom.remaining_bom_quantity = Math.max(0, Math.round((repTaskNum - completedTillDate) * 100) / 100);
+            bom.bom_completed_today = wdAgg ? Math.round(wdAgg.today * 100) / 100 : 0;
+            bom.bom_completed_this_month = wdAgg ? Math.round(wdAgg.thisMonth * 100) / 100 : 0;
+            bom.work_updates = wdAgg ? wdAgg.updates : [];
+          } else {
+            const bomInstanceKey = `${bom.project_estimation_id}_${bom.bom_id}`;
+
+            const completedTillDate = bomCompletedTillDateMin.get(bomInstanceKey) || 0;
+            const completedTillYesterday = bomCompletedYesterdayMin.get(bomInstanceKey) || 0;
+            const completedBeforeThisMonth = bomCompletedBeforeThisMonthMin.get(bomInstanceKey) || 0;
+
+            bom.bom_completed_till_date = completedTillDate;
+            bom.remaining_bom_quantity = Math.max(0, repTaskNum - completedTillDate);
+            bom.bom_completed_today = Math.max(0, completedTillDate - completedTillYesterday);
+            bom.bom_completed_this_month = Math.max(0, completedTillDate - completedBeforeThisMonth);
+          }
 
           bom.progresses = Array.from(bom.progresses.values());
           bomsArray.push(bom);
@@ -4428,6 +4726,89 @@ class WorkProgressAsPerProjectSiteController {
       return res.status(500).json({
         success: false,
         message: "Failed to generate contractor team work report",
+        error: err.message,
+      });
+    }
+  };
+
+  /**
+   * Fetch Work-Description-only (no-material) DPR logs for a project & site.
+   */
+  getWorkDescriptionProgress = async (req, res) => {
+    try {
+      await ensureWorkProgressSchema();
+
+      const { project_id, project_site_id, project_estimation_id } = req.body;
+
+      if (!project_id || !project_site_id) {
+        return res.status(400).json({
+          success: false,
+          message: "project_id and project_site_id are required",
+        });
+      }
+
+      let sql = `
+        SELECT
+          w.work_progress_site_id,
+          w.project_id,
+          w.project_site_id,
+          w.is_it_work_description,
+          w.project_estimation_id,
+          w.billing_id,
+          w.project_work_description_id,
+          COALESCE(NULLIF(t.bom_name, ''), rwd.work_description, wd.work_description) AS work_description_title,
+          wd.work_description AS project_work_description,
+          t.rep_task AS planned_qty,
+          t.bom_unit AS unit,
+          t.bom_price AS rate,
+          w.contractor_team_id,
+          ct.team_name AS contractor_team_name,
+          w.rep_task,
+          w.total_progress,
+          w.service_work_details,
+          w.remarks,
+          DATE_FORMAT(w.date, '%Y-%m-%d') AS date,
+          w.billing_status,
+          u.name AS created_by_name,
+          w.created_at
+        FROM tx_work_progress w
+        LEFT JOIN tx_project_details_with_estimation t
+          ON w.project_estimation_id = t.project_estimation_id
+        LEFT JOIN md_project_billing pb
+          ON w.billing_id = pb.billing_id
+        LEFT JOIN md_project_work_description wd
+          ON pb.project_work_description_id = wd.project_work_description_id
+        LEFT JOIN md_project_work_description rwd
+          ON w.project_work_description_id = rwd.project_work_description_id
+        LEFT JOIN md_contractor_team ct
+          ON w.contractor_team_id = ct.contractor_team_id
+        LEFT JOIN users u
+          ON w.created_by = u.id
+        WHERE w.project_id = ?
+          AND w.project_site_id = ?
+          AND w.is_it_work_description = 1
+      `;
+
+      const params = [Number(project_id), Number(project_site_id)];
+
+      if (project_estimation_id) {
+        sql += ` AND w.project_estimation_id = ?`;
+        params.push(Number(project_estimation_id));
+      }
+
+      sql += ` ORDER BY w.date DESC, w.work_progress_site_id DESC`;
+
+      const rows = await customSelectSqlQuery2(sql, params);
+
+      return res.status(200).json({
+        success: true,
+        data: rows || [],
+      });
+    } catch (err) {
+      console.error("Error in getWorkDescriptionProgress:", err);
+      return res.status(500).json({
+        success: false,
+        message: "Failed to fetch work description progress",
         error: err.message,
       });
     }
